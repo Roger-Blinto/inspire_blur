@@ -38,6 +38,19 @@ class Inspire {
     }
   }
 
+  /// Prepares a backdrop mode before switching a visible widget to it.
+  ///
+  /// Returns false if the shader program could not be loaded.
+  static Future<bool> prepareBackdrop({
+    BackdropSampling sampling = BackdropSampling.separate,
+    BackdropResolution resolution = BackdropResolution.full,
+  }) async =>
+      await InspireShaders.loadBackdrop(
+        paired: sampling == BackdropSampling.pairedBilinear,
+        scaled: resolution != BackdropResolution.full,
+      ) !=
+      null;
+
   /// Blurs content behind this widget.
   ///
   /// It is a scene-level blur, meaning that the blur effect is applied
@@ -52,6 +65,8 @@ class Inspire {
   /// To allow gestures to pass-through it, wrap it in [IgnorePointer].
   static Widget backdropBlur({
     required InspireBlurConfig config,
+    BackdropSampling sampling = BackdropSampling.separate,
+    BackdropResolution resolution = BackdropResolution.full,
     Clip clipBehavior = Clip.antiAlias,
     bool useRepaintBoundary = true,
     Object? layoutInvalidationKey,
@@ -59,6 +74,8 @@ class Inspire {
   }) {
     return InspireBackdropBlur(
       config: config,
+      sampling: sampling,
+      resolution: resolution,
       clipBehavior: clipBehavior,
       useRepaintBoundary: useRepaintBoundary,
       layoutInvalidationKey: layoutInvalidationKey,

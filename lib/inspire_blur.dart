@@ -13,7 +13,8 @@ library;
 export 'src/color_adjustment/blur_color_adjustment.dart'
     show BlurColorAdjustment;
 export 'src/distribution/blur_distribution.dart';
-export 'src/inspire_backdrop_blur.dart' show InspireBackdropBlur;
+export 'src/inspire_backdrop_blur.dart'
+    show BackdropResolution, BackdropSampling, InspireBackdropBlur;
 export 'src/inspire_blur.dart' show Inspire;
 export 'src/inspire_blur_config.dart' show InspireBlurConfig;
 export 'src/inspire_blur_mode.dart' show InspireBlurMode;

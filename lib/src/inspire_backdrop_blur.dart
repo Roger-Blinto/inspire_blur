@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -8,6 +10,29 @@ import 'package:inspire_blur/src/inspire_child_blur.dart';
 import 'package:inspire_blur/src/inspire_shaders.dart';
 import 'package:inspire_blur/src/transform/blur_transform.dart';
 import 'package:inspire_blur/src/utils/extensions/inspire_geometry_extensions.dart';
+
+/// How the backdrop shader reads neighbouring pixels along each blur axis.
+enum BackdropSampling {
+  /// Reads each pixel individually with nearest-neighbour filtering.
+  separate,
+
+  /// Approximates two adjacent weighted samples with one bilinear lookup.
+  pairedBilinear,
+}
+
+/// Fraction of each backdrop dimension used for a clipped, two-axis blur.
+///
+/// Reduced resolutions use paired sampling and preserve full-size foregrounds.
+enum BackdropResolution {
+  full(1),
+  half(0.5),
+  threeEighths(0.375),
+  quarter(0.25);
+
+  const BackdropResolution(this.scale);
+
+  final double scale;
+}
 
 /// Applies a blur effect to the content behind this widget.
 ///
@@ -21,6 +46,13 @@ class InspireBackdropBlur extends StatelessWidget {
   ///
   /// Specifies the strength and spatial distribution of the blur effect.
   final InspireBlurConfig config;
+
+  /// Sampling strategy used for the backdrop texture.
+  final BackdropSampling sampling;
+
+  /// Resolution of the backdrop passes. Reduced resolutions require paired
+  /// sampling, clipping, two blur axes, and no shader color adjustment.
+  final BackdropResolution resolution;
 
   /// Defines how the blur effect is clipped.
   ///
@@ -72,11 +104,14 @@ class InspireBackdropBlur extends StatelessWidget {
   const InspireBackdropBlur({
     super.key,
     required this.config,
+    this.sampling = BackdropSampling.separate,
+    this.resolution = BackdropResolution.full,
     this.clipBehavior = Clip.antiAlias,
     this.useRepaintBoundary = true,
     this.layoutInvalidationKey,
     this.child,
-  });
+  }) : assert(resolution == BackdropResolution.full ||
+            sampling == BackdropSampling.pairedBilinear);
 
   @override
   Widget build(BuildContext context) {
@@ -107,6 +142,9 @@ class InspireBackdropBlur extends StatelessWidget {
             sigmaVertical != null &&
             sigmaHorizontal > 0.0 &&
             sigmaVertical > 0.0) {
+          final scaled = resolution != BackdropResolution.full &&
+              clipBehavior != Clip.none &&
+              !config.colorAdjustment.isActive;
           return _wrapWithClipRect(
             child: _maybeWrapWithRepaintBoundary(
               child: Stack(
@@ -119,19 +157,25 @@ class InspireBackdropBlur extends StatelessWidget {
                       globalBounds: globalBounds,
                       direction: Axis.horizontal,
                       sigma: sigmaHorizontal,
+                      verticalSigma: scaled ? sigmaVertical : null,
+                      sampling: sampling,
+                      resolution: scaled ? resolution : BackdropResolution.full,
                     ),
                   ),
-                  Positioned.fill(
-                    child: _InspireBackdropBlurPass(
-                      gradientMap: gradientMap,
-                      transform: config.transform,
-                      colorAdjustment: config.colorAdjustment,
-                      globalBounds: globalBounds,
-                      direction: Axis.vertical,
-                      sigma: sigmaVertical,
+                  if (!scaled)
+                    Positioned.fill(
+                      child: _InspireBackdropBlurPass(
+                        gradientMap: gradientMap,
+                        transform: config.transform,
+                        colorAdjustment: config.colorAdjustment,
+                        globalBounds: globalBounds,
+                        direction: Axis.vertical,
+                        sigma: sigmaVertical,
+                        sampling: sampling,
+                      ),
                     ),
-                  ),
-                  if (childValue != null) childValue,
+                  if (childValue != null)
+                    KeyedSubtree(key: const ValueKey(0), child: childValue),
                 ],
               ),
             ),
@@ -148,6 +192,7 @@ class InspireBackdropBlur extends StatelessWidget {
                 globalBounds: globalBounds,
                 direction: Axis.horizontal,
                 sigma: sigmaHorizontal,
+                sampling: sampling,
                 child: childValue,
               ),
             ),
@@ -168,6 +213,7 @@ class InspireBackdropBlur extends StatelessWidget {
                 globalBounds: globalBounds,
                 direction: Axis.vertical,
                 sigma: sigmaVertical ?? 0.0,
+                sampling: sampling,
                 child: childValue,
               ),
             ),
@@ -199,6 +245,9 @@ class _InspireBackdropBlurPass extends StatefulWidget {
   final Rect globalBounds;
   final Axis direction;
   final double sigma;
+  final double? verticalSigma;
+  final BackdropSampling sampling;
+  final BackdropResolution resolution;
   final Widget? child;
 
   const _InspireBackdropBlurPass({
@@ -208,6 +257,9 @@ class _InspireBackdropBlurPass extends StatefulWidget {
     required this.globalBounds,
     required this.direction,
     required this.sigma,
+    this.verticalSigma,
+    required this.sampling,
+    this.resolution = BackdropResolution.full,
     this.child,
   });
 
@@ -218,6 +270,41 @@ class _InspireBackdropBlurPass extends StatefulWidget {
 
 class _InspireBackdropBlurPassState extends State<_InspireBackdropBlurPass> {
   ui.FragmentShader? _shader;
+  ui.FragmentShader? _verticalShader;
+  ui.FilterQuality _filterQuality = ui.FilterQuality.none;
+  BackdropResolution _resolution = BackdropResolution.full;
+  int _shaderRequest = 0;
+
+  static final _scaleFilters = {
+    for (final resolution in BackdropResolution.values)
+      if (resolution != BackdropResolution.full)
+        resolution: (
+          down: _scaleFilter(resolution.scale),
+          up: _scaleFilter(1 / resolution.scale),
+        ),
+  };
+
+  static ui.ImageFilter _scaleFilter(double scale) => ui.ImageFilter.matrix(
+        Float64List.fromList([
+          scale,
+          0,
+          0,
+          0,
+          0,
+          scale,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+        ]),
+        filterQuality: ui.FilterQuality.low,
+      );
 
   @override
   void initState() {
@@ -226,59 +313,137 @@ class _InspireBackdropBlurPassState extends State<_InspireBackdropBlurPass> {
   }
 
   void _loadShader() {
-    InspireShaders.backdropBlur.then((program) {
-      final shader = program?.fragmentShader();
-      if (mounted) {
-        setState(() {
-          _shader = shader;
-          _updateShader();
-        });
-      } else {
-        _shader = shader;
-        _updateShader();
-      }
+    final request = ++_shaderRequest;
+    final resolution = widget.resolution;
+    final scaled = resolution != BackdropResolution.full;
+    final paired = widget.sampling == BackdropSampling.pairedBilinear;
+    final loaded =
+        InspireShaders.loadedBackdrop(paired: paired, scaled: scaled);
+    if (loaded != null) {
+      _setShader(loaded, paired: paired, resolution: resolution);
+      return;
+    }
+
+    unawaited(_loadPendingShader(request, paired, resolution));
+  }
+
+  Future<void> _loadPendingShader(
+    int request,
+    bool paired,
+    BackdropResolution resolution,
+  ) async {
+    final scaled = resolution != BackdropResolution.full;
+    final program =
+        await InspireShaders.loadBackdrop(paired: paired, scaled: scaled);
+    final fallback = program == null && paired && !scaled
+        ? await InspireShaders.backdropBlur
+        : null;
+    if (!mounted || request != _shaderRequest) return;
+
+    setState(() {
+      _setShader(program ?? fallback,
+          paired: program != null && paired, resolution: resolution);
+      _updateShader();
     });
+  }
+
+  void _setShader(
+    ui.FragmentProgram? program, {
+    required bool paired,
+    required BackdropResolution resolution,
+  }) {
+    final previous = _shader;
+    final previousVertical = _verticalShader;
+    _shader = program?.fragmentShader();
+    _verticalShader = resolution == BackdropResolution.full
+        ? null
+        : program?.fragmentShader();
+    _resolution =
+        _verticalShader == null ? BackdropResolution.full : resolution;
+    _filterQuality = paired ? ui.FilterQuality.low : ui.FilterQuality.none;
+    if (previous != null || previousVertical != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        previous?.dispose();
+        previousVertical?.dispose();
+      });
+    }
   }
 
   @override
   void didUpdateWidget(covariant _InspireBackdropBlurPass oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.sampling != widget.sampling ||
+        oldWidget.resolution != widget.resolution) {
+      _loadShader();
+    }
     _updateShader();
   }
 
   void _updateShader() {
-    final dpr = MediaQuery.of(context).devicePixelRatio;
+    final shader = _shader;
+    if (shader == null) return;
+    final view = View.of(context);
+    final scale = _resolution.scale;
+    final dpr = MediaQuery.devicePixelRatioOf(context) * scale;
 
+    _configureShader(shader, widget.sigma * scale, widget.direction, dpr);
+    final vertical = _verticalShader;
+    if (vertical == null) return;
+
+    _configureShader(vertical, (widget.verticalSigma ?? widget.sigma) * scale,
+        Axis.vertical, dpr);
+    final size = view.physicalSize;
+    shader
+      ..setFloat(24, scale)
+      ..setFloat(25, size.width * scale)
+      ..setFloat(26, size.height * scale)
+      ..setFloat(27, 0);
+    vertical
+      ..setFloat(24, scale)
+      ..setFloat(25, size.width * scale)
+      ..setFloat(26, size.height * scale)
+      ..setFloat(27, 1);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _updateShader();
+  }
+
+  void _configureShader(
+      ui.FragmentShader shader, double sigma, Axis direction, double dpr) {
     final normalizedOrigin = widget.transform.origin.toNormalizedOffset();
 
-    _shader?.setImageSampler(1, widget.gradientMap);
-    _shader?.setFloat(2, widget.sigma);
-    _shader?.setFloat(3, widget.direction == Axis.horizontal ? 1.0 : 0.0);
-    _shader?.setFloat(4, widget.direction == Axis.vertical ? 1.0 : 0.0);
-    _shader?.setFloat(5, widget.globalBounds.left * dpr);
-    _shader?.setFloat(6, widget.globalBounds.top * dpr);
-    _shader?.setFloat(7, widget.globalBounds.width * dpr);
-    _shader?.setFloat(8, widget.globalBounds.height * dpr);
-    _shader?.setFloat(9, widget.transform.scale.scaleX);
-    _shader?.setFloat(10, widget.transform.scale.scaleY);
-    _shader?.setFloat(11, widget.transform.offset.dx);
-    _shader?.setFloat(12, widget.transform.offset.dy);
-    _shader?.setFloat(13, widget.transform.rotation);
-    _shader?.setFloat(14, normalizedOrigin.dx);
-    _shader?.setFloat(15, normalizedOrigin.dy);
-    _shader?.setFloat(16, widget.transform.inversionFactor);
-    _shader?.setFloat(17, widget.colorAdjustment.shaderBrightness);
-    _shader?.setFloat(18, widget.colorAdjustment.shaderContrast);
-    _shader?.setFloat(19, widget.colorAdjustment.shaderExposure);
-    _shader?.setFloat(20, widget.colorAdjustment.shaderSaturation);
-    _shader?.setFloat(21, widget.colorAdjustment.shaderVibrance);
-    _shader?.setFloat(22, widget.colorAdjustment.blurAdjustmentStrength);
-    _shader?.setFloat(23, widget.colorAdjustment.nonBlurAdjustmentStrength);
+    shader.setImageSampler(1, widget.gradientMap);
+    shader.setFloat(2, sigma);
+    shader.setFloat(3, direction == Axis.horizontal ? 1.0 : 0.0);
+    shader.setFloat(4, direction == Axis.vertical ? 1.0 : 0.0);
+    shader.setFloat(5, widget.globalBounds.left * dpr);
+    shader.setFloat(6, widget.globalBounds.top * dpr);
+    shader.setFloat(7, widget.globalBounds.width * dpr);
+    shader.setFloat(8, widget.globalBounds.height * dpr);
+    shader.setFloat(9, widget.transform.scale.scaleX);
+    shader.setFloat(10, widget.transform.scale.scaleY);
+    shader.setFloat(11, widget.transform.offset.dx);
+    shader.setFloat(12, widget.transform.offset.dy);
+    shader.setFloat(13, widget.transform.rotation);
+    shader.setFloat(14, normalizedOrigin.dx);
+    shader.setFloat(15, normalizedOrigin.dy);
+    shader.setFloat(16, widget.transform.inversionFactor);
+    shader.setFloat(17, widget.colorAdjustment.shaderBrightness);
+    shader.setFloat(18, widget.colorAdjustment.shaderContrast);
+    shader.setFloat(19, widget.colorAdjustment.shaderExposure);
+    shader.setFloat(20, widget.colorAdjustment.shaderSaturation);
+    shader.setFloat(21, widget.colorAdjustment.shaderVibrance);
+    shader.setFloat(22, widget.colorAdjustment.blurAdjustmentStrength);
+    shader.setFloat(23, widget.colorAdjustment.nonBlurAdjustmentStrength);
   }
 
   @override
   void dispose() {
     _shader?.dispose();
+    _verticalShader?.dispose();
     super.dispose();
   }
 
@@ -288,7 +453,7 @@ class _InspireBackdropBlurPassState extends State<_InspireBackdropBlurPass> {
     if (shader == null) return widget.child ?? const SizedBox.shrink();
 
     return BackdropFilter(
-      filter: ui.ImageFilter.shader(shader),
+      filter: _filter(shader),
       // The child of BackdropFilter is drawn over the blurred background.
       //
       // If no child is provided, a transparent content is filled in order
@@ -299,6 +464,24 @@ class _InspireBackdropBlurPassState extends State<_InspireBackdropBlurPass> {
             color: Colors.transparent,
             child: SizedBox.expand(),
           ),
+    );
+  }
+
+  ui.ImageFilter _filter(ui.FragmentShader shader) {
+    final horizontal = _filterQuality == ui.FilterQuality.low
+        ? ui.ImageFilter.shader(shader, filterQuality: ui.FilterQuality.low)
+        : ui.ImageFilter.shader(shader);
+    final vertical = _verticalShader;
+    if (vertical == null) return horizontal;
+
+    final scaling = _scaleFilters[_resolution]!;
+    return ui.ImageFilter.compose(
+      outer: scaling.up,
+      inner: ui.ImageFilter.compose(
+        outer: ui.ImageFilter.shader(vertical,
+            filterQuality: ui.FilterQuality.low),
+        inner: ui.ImageFilter.compose(outer: horizontal, inner: scaling.down),
+      ),
     );
   }
 }

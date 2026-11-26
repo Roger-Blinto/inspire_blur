@@ -13,13 +13,41 @@ class InspireShaders {
         'shaders/inspire_blur_child.frag',
       );
 
-  static Future<FragmentProgram?>? _backdropBlurFuture;
+  static final _backdropFutures = <String, Future<FragmentProgram?>>{};
+  static final _loadedBackdrops = <String, FragmentProgram>{};
 
-  /// Returns the backdrop blur shader, or `null` if it cannot be loaded.
-  static Future<FragmentProgram?> get backdropBlur =>
-      _backdropBlurFuture ??= _loadShader(
-        'shaders/inspire_blur_backdrop.frag',
-      );
+  static String _backdropAsset({required bool paired, required bool scaled}) =>
+      scaled
+          ? 'shaders/inspire_blur_backdrop_scaled.frag'
+          : paired
+              ? 'shaders/inspire_blur_backdrop_paired.frag'
+              : 'shaders/inspire_blur_backdrop.frag';
+
+  static Future<FragmentProgram?> loadBackdrop({
+    bool paired = false,
+    bool scaled = false,
+  }) {
+    final asset = _backdropAsset(paired: paired, scaled: scaled);
+    return _backdropFutures.putIfAbsent(asset, () async {
+      final program = await _loadShader(asset);
+      if (program != null) _loadedBackdrops[asset] = program;
+      return program;
+    });
+  }
+
+  static FragmentProgram? loadedBackdrop({
+    required bool paired,
+    required bool scaled,
+  }) =>
+      _loadedBackdrops[_backdropAsset(paired: paired, scaled: scaled)];
+
+  static Future<FragmentProgram?> get backdropBlur => loadBackdrop();
+
+  static Future<FragmentProgram?> get pairedBackdropBlur =>
+      loadBackdrop(paired: true);
+
+  static Future<FragmentProgram?> get scaledBackdropBlur =>
+      loadBackdrop(scaled: true);
 
   /// Tries to load asset from two different paths during:
   /// * Normal package use.
@@ -39,6 +67,7 @@ class InspireShaders {
   @visibleForTesting
   static void reset() {
     _childBlurFuture = null;
-    _backdropBlurFuture = null;
+    _backdropFutures.clear();
+    _loadedBackdrops.clear();
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inspire_blur/src/inspire_backdrop_blur.dart';
@@ -35,6 +37,66 @@ void main() {
 
     expect(find.byType(Container), findsOneWidget);
     expect(find.byType(InspireBackdropBlur), findsOneWidget);
+    expect(
+      tester.widget<InspireBackdropBlur>(find.byType(InspireBackdropBlur)).sampling,
+      BackdropSampling.separate,
+    );
+  });
+
+  testWidgets('prepared backdrop quality changes in one frame', (tester) async {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder).drawColor(const ui.Color(0xffffffff), ui.BlendMode.src);
+    final picture = recorder.endRecording();
+    addTearDown(picture.dispose);
+    final mask = picture.toImageSync(1, 1);
+    addTearDown(mask.dispose);
+    final config = InspireBlurConfig.customMask(maskImage: mask, sigma: 5);
+    const childKey = ValueKey('blur child');
+
+    Future<void> show(BackdropSampling sampling, BackdropResolution resolution) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Inspire.backdropBlur(
+            config: config,
+            sampling: sampling,
+            resolution: resolution,
+            child: const SizedBox.expand(key: childKey),
+          ),
+        ),
+      );
+    }
+
+    await tester.runAsync(() async {
+      expect(await Inspire.prepareBackdrop(), isTrue);
+      for (final resolution in BackdropResolution.values) {
+        expect(
+          await Inspire.prepareBackdrop(sampling: BackdropSampling.pairedBilinear, resolution: resolution),
+          isTrue,
+        );
+      }
+    });
+    await show(BackdropSampling.separate, BackdropResolution.full);
+    await tester.pumpAndSettle();
+    expect(find.byType(BackdropFilter), findsNWidgets(2));
+    final child = tester.element(find.byKey(childKey));
+
+    for (final resolution in BackdropResolution.values) {
+      await show(BackdropSampling.pairedBilinear, resolution);
+      expect(tester.element(find.byKey(childKey)), same(child));
+      expect(find.byType(BackdropFilter), findsNWidgets(resolution == BackdropResolution.full ? 2 : 1));
+    }
+
+    await show(BackdropSampling.separate, BackdropResolution.full);
+    expect(tester.element(find.byKey(childKey)), same(child));
+    expect(find.byType(BackdropFilter), findsNWidgets(2));
+  }, skip: !ui.ImageFilter.isShaderFilterSupported);
+
+  testWidgets('all backdrop shader programs are bundled', (tester) async {
+    await tester.runAsync(() async {
+      expect(await InspireShaders.backdropBlur, isNotNull);
+      expect(await InspireShaders.pairedBackdropBlur, isNotNull);
+      expect(await InspireShaders.scaledBackdropBlur, isNotNull);
+    });
   });
 
   testWidgets('Rebuild of child blur does not crash', (tester) async {

@@ -18,6 +18,7 @@ topics:
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
+  flutter: ">=3.50.1"
 
 dependencies:
   flutter:
@@ -33,4 +34,6 @@ dev_dependencies:
 flutter:
   shaders:
     - shaders/inspire_blur_backdrop.frag
+    - shaders/inspire_blur_backdrop_paired.frag
+    - shaders/inspire_blur_backdrop_scaled.frag
     - shaders/inspire_blur_child.frag
